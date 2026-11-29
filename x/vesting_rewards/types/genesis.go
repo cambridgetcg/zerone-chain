@@ -122,10 +122,10 @@ func (gs *GenesisState) Validate() error {
 
 // ValidateParams validates vesting_rewards module parameters.
 func ValidateParams(p *Params) error {
-	if err := validateRevenueSplit(p.RevenueSplit); err != nil {
+	if err := ValidateRevenueSplit(p.RevenueSplit); err != nil {
 		return err
 	}
-	if err := validateProtocolSubSplit(p.ProtocolSubSplit); err != nil {
+	if err := ValidateProtocolSubSplit(p.ProtocolSubSplit); err != nil {
 		return err
 	}
 	if p.BlocksPerRewardEpoch == 0 {
@@ -172,26 +172,37 @@ func ValidateFounderShareImmutability(current *Params, proposed *Params) error {
 	return nil
 }
 
-// validateRevenueSplit checks that the revenue split sums to 1,000,000.
-func validateRevenueSplit(split *commontypes.RevenueSplit) error {
+// ValidateRevenueSplit checks that every component is <= 1,000,000 and the
+// 4-way split sums to exactly 1,000,000 without uint64 wraparound.
+func ValidateRevenueSplit(split *commontypes.RevenueSplit) error {
 	if split == nil {
 		return nil // defaults used
 	}
+	const maxBps uint64 = 1_000_000
+	if split.ContributorBps > maxBps || split.ProtocolBps > maxBps ||
+		split.ResearchBps > maxBps || split.DevelopmentBps > maxBps {
+		return fmt.Errorf("each revenue split component must be <= %d", maxBps)
+	}
 	total := split.ContributorBps + split.ProtocolBps + split.ResearchBps + split.DevelopmentBps
-	if total != 1000000 {
-		return fmt.Errorf("revenue split must sum to 1000000, got %d", total)
+	if total != maxBps {
+		return fmt.Errorf("revenue split must sum to %d, got %d", maxBps, total)
 	}
 	return nil
 }
 
-// validateProtocolSubSplit checks that the protocol sub-split sums to 1,000,000.
-func validateProtocolSubSplit(split *commontypes.ProtocolSubSplit) error {
+// ValidateProtocolSubSplit checks that every component is <= 1,000,000 and the
+// 3-way protocol sub-split sums to exactly 1,000,000 without uint64 wraparound.
+func ValidateProtocolSubSplit(split *commontypes.ProtocolSubSplit) error {
 	if split == nil {
 		return nil // defaults used
 	}
+	const maxBps uint64 = 1_000_000
+	if split.CitationBps > maxBps || split.VerificationBps > maxBps || split.TreasuryBps > maxBps {
+		return fmt.Errorf("each protocol sub-split component must be <= %d", maxBps)
+	}
 	total := split.CitationBps + split.VerificationBps + split.TreasuryBps
-	if total != 1000000 {
-		return fmt.Errorf("protocol sub-split must sum to 1000000, got %d", total)
+	if total != maxBps {
+		return fmt.Errorf("protocol sub-split must sum to %d, got %d", maxBps, total)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"math"
 
 	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -101,8 +102,12 @@ func (k Keeper) ComputeTrainingValueWeight(ctx context.Context, factID string) T
 		return out
 	}
 
-	// Base: survived falsification attempts + 1. Popper, not popularity.
-	out.BaseWeight = fact.CorroborationCount + 1
+	// Base: survived falsification attempts + 1 (saturating). Popper, not popularity.
+	if fact.CorroborationCount == math.MaxUint64 {
+		out.BaseWeight = math.MaxUint64
+	} else {
+		out.BaseWeight = fact.CorroborationCount + 1
+	}
 
 	// Methodology normalization.
 	out.MethodologyMultiplier = k.getMethodologyNormalizationBps(ctx, fact.MethodId)
@@ -132,15 +137,13 @@ func (k Keeper) ComputeTrainingValueWeight(ctx context.Context, factID string) T
 	// linear decay 1.0× at depth 0 → 0.5× at depth 10+.
 	out.AxiomProximity = axiomProximityBps(fact.AxiomDistance)
 
-	// Hardening: accelerating return on corroboration. BaseWeight already
-	// scales linearly (each survived attack adds 1); hardening adds a
-	// multiplicative bonus that tops out at the cap. The combination
-	// rewards facts that have run a long gauntlet exponentially more
-	// than facts that have barely been tested, encouraging submitters to
-	// welcome stress-testing of their own claims.
-	out.HardeningMultiplier = bps + fact.CorroborationCount*hardeningPerCorroboration
-	if out.HardeningMultiplier > hardeningMaxBps {
+	// Hardening: accelerating return on corroboration. Cap before multiplication
+	// so extreme CorroborationCount values cannot wrap uint64 below hardeningMaxBps.
+	const maxHardeningCorroborations = (hardeningMaxBps - bps) / hardeningPerCorroboration
+	if fact.CorroborationCount >= maxHardeningCorroborations {
 		out.HardeningMultiplier = hardeningMaxBps
+	} else {
+		out.HardeningMultiplier = bps + fact.CorroborationCount*hardeningPerCorroboration
 	}
 
 	// Counterexample multiplier (commitment 15: counterexamples are
@@ -159,7 +162,7 @@ func (k Keeper) ComputeTrainingValueWeight(ctx context.Context, factID string) T
 	}
 
 	// Compose: final = base × meth × vind × cal × proximity × hardening × counterexample.
-	final := uint64(out.BaseWeight) * bps
+	final := safeMulDivTVW(out.BaseWeight, bps, 1)
 	final = safeMulDivTVW(final, out.MethodologyMultiplier, bps)
 	final = safeMulDivTVW(final, out.VindicationMultiplier, bps)
 	final = safeMulDivTVW(final, out.SubmitterCalibration, bps)

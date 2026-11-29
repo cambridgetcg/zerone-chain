@@ -92,11 +92,16 @@ func (m msgServer) ClaimVesting(
 }
 
 // FalsifyVesting triggers clawback for a falsified vesting schedule.
+// Only callable by module authority (governance/knowledge/dispute adjudication).
 func (m msgServer) FalsifyVesting(
 	goCtx context.Context,
 	msg *types.MsgFalsifyVesting,
 ) (*types.MsgFalsifyVestingResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+
+	if msg.Challenger != m.Keeper.GetAuthority() {
+		return nil, types.ErrUnauthorized
+	}
 
 	schedule, found := m.Keeper.GetVestingSchedule(ctx, msg.VestingId)
 	if !found {
@@ -295,6 +300,10 @@ func (m msgServer) UpdateParams(
 	}
 
 	if msg.Params != nil {
+		if err := types.ValidateParams(msg.Params); err != nil {
+			return nil, err
+		}
+
 		// Enforce founder share immutability
 		current := m.Keeper.GetParams(ctx)
 		if err := types.ValidateFounderShareImmutability(current, msg.Params); err != nil {

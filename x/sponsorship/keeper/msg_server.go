@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 
 	sdkmath "cosmossdk.io/math"
@@ -37,6 +38,14 @@ func (m msgServer) CreateBountyOrder(goCtx context.Context, msg *types.MsgCreate
 	if msg.DurationBlocks < params.MinDurationBlocks {
 		return nil, fmt.Errorf("%w: duration_blocks %d < min %d", types.ErrInvalidConfig, msg.DurationBlocks, params.MinDurationBlocks)
 	}
+	blockHeight := ctx.BlockHeight()
+	if blockHeight < 0 {
+		return nil, fmt.Errorf("%w: negative block height %d", types.ErrInvalidConfig, blockHeight)
+	}
+	currentBlock := uint64(blockHeight)
+	if msg.DurationBlocks > math.MaxUint64-currentBlock {
+		return nil, fmt.Errorf("%w: duration_blocks %d overflows end_block at height %d", types.ErrInvalidConfig, msg.DurationBlocks, currentBlock)
+	}
 	if m.CountActiveBountiesBySponsor(ctx, msg.Sponsor) >= params.MaxActiveBountiesPerSponsor {
 		return nil, fmt.Errorf("%w: max active bounties for sponsor reached (%d)", types.ErrInvalidConfig, params.MaxActiveBountiesPerSponsor)
 	}
@@ -67,7 +76,6 @@ func (m msgServer) CreateBountyOrder(goCtx context.Context, msg *types.MsgCreate
 	}
 
 	// Build and store the bounty.
-	currentBlock := uint64(ctx.BlockHeight())
 	id := fmt.Sprintf("bounty-%d", m.nextBountyID(ctx))
 	order := &types.BountyOrder{
 		Id:               id,

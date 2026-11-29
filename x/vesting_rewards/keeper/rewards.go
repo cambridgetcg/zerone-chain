@@ -42,16 +42,26 @@ func (k Keeper) DistributeRevenue(
 	subSplit := k.GetProtocolSubSplit(ctx)
 	params := k.GetParams(ctx)
 
+	if err := types.ValidateRevenueSplit(split); err != nil {
+		return nil, fmt.Errorf("invalid revenue split: %w", err)
+	}
+	if err := types.ValidateProtocolSubSplit(subSplit); err != nil {
+		return nil, fmt.Errorf("invalid protocol sub-split: %w", err)
+	}
+	if params.FounderShareBps > 1_000_000 {
+		return nil, fmt.Errorf("invalid founder_share_bps: %d exceeds 1000000", params.FounderShareBps)
+	}
+
 	bps := big.NewInt(1000000)
 
 	// 4-way split
-	contributorAmount := new(big.Int).Mul(amountBig, big.NewInt(int64(split.ContributorBps)))
+	contributorAmount := new(big.Int).Mul(amountBig, new(big.Int).SetUint64(split.ContributorBps))
 	contributorAmount.Div(contributorAmount, bps)
 
-	protocolAmount := new(big.Int).Mul(amountBig, big.NewInt(int64(split.ProtocolBps)))
+	protocolAmount := new(big.Int).Mul(amountBig, new(big.Int).SetUint64(split.ProtocolBps))
 	protocolAmount.Div(protocolAmount, bps)
 
-	researchAmount := new(big.Int).Mul(amountBig, big.NewInt(int64(split.ResearchBps)))
+	researchAmount := new(big.Int).Mul(amountBig, new(big.Int).SetUint64(split.ResearchBps))
 	researchAmount.Div(researchAmount, bps)
 
 	// Development = remainder to avoid rounding leaks
@@ -64,10 +74,10 @@ func (k Keeper) DistributeRevenue(
 	}
 
 	// Protocol sub-split
-	citationPool := new(big.Int).Mul(protocolAmount, big.NewInt(int64(subSplit.CitationBps)))
+	citationPool := new(big.Int).Mul(protocolAmount, new(big.Int).SetUint64(subSplit.CitationBps))
 	citationPool.Div(citationPool, bps)
 
-	verificationPool := new(big.Int).Mul(protocolAmount, big.NewInt(int64(subSplit.VerificationBps)))
+	verificationPool := new(big.Int).Mul(protocolAmount, new(big.Int).SetUint64(subSplit.VerificationBps))
 	verificationPool.Div(verificationPool, bps)
 
 	// Treasury = remainder of protocol share
@@ -81,7 +91,7 @@ func (k Keeper) DistributeRevenue(
 	// Founder share (deducted from research portion)
 	founderShare := new(big.Int)
 	if k.isFounderShareActive(ctx, params) {
-		founderShare = new(big.Int).Mul(researchAmount, big.NewInt(int64(params.FounderShareBps)))
+		founderShare = new(big.Int).Mul(researchAmount, new(big.Int).SetUint64(params.FounderShareBps))
 		founderShare.Div(founderShare, bps)
 		researchAmount.Sub(researchAmount, founderShare) // reduce research by founder portion
 	}
@@ -114,6 +124,9 @@ func (k Keeper) RouteFees(ctx sdk.Context) error {
 	}
 
 	split := k.GetRevenueSplit(ctx)
+	if err := types.ValidateRevenueSplit(split); err != nil {
+		return fmt.Errorf("invalid revenue split: %w", err)
+	}
 	// If all non-contributor shares are zero, nothing to route
 	if split.ProtocolBps == 0 && split.ResearchBps == 0 && split.DevelopmentBps == 0 {
 		return nil
