@@ -28,8 +28,8 @@ func (k Keeper) BeginBlocker(ctx context.Context) error {
 	k.IterateProviders(ctx, func(p *types.ComputeProvider) bool {
 		switch p.Status {
 		case "active":
-			// 1. Check liveness: jail providers that missed heartbeat.
-			if p.LastHeartbeat+params.HeartbeatIntervalBlocks < currentBlock {
+			// 1. Check liveness (overflow-free): jail providers that missed heartbeat.
+			if currentBlock > p.LastHeartbeat && currentBlock-p.LastHeartbeat > params.HeartbeatIntervalBlocks {
 				p.Status = "jailed"
 				toUpdate = append(toUpdate, p)
 				k.Logger(ctx).Info("provider jailed for missed heartbeat",
@@ -52,8 +52,8 @@ func (k Keeper) BeginBlocker(ctx context.Context) error {
 			}
 
 		case "unbonding":
-			// 3. Complete unbondings: refund stake and remove provider.
-			if p.UnbondingAt+params.ProviderUnbondingBlocks <= currentBlock {
+			// 3. Complete unbondings (overflow-free): refund stake and remove provider.
+			if currentBlock >= p.UnbondingAt && currentBlock-p.UnbondingAt >= params.ProviderUnbondingBlocks {
 				toDelete = append(toDelete, p.Address)
 				toRefund = append(toRefund, struct {
 					address string

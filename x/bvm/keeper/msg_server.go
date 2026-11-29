@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/big"
 
 	sdkmath "cosmossdk.io/math"
@@ -137,10 +138,17 @@ func (m msgServer) CallContract(goCtx context.Context, msg *types.MsgCallContrac
 	callerBytes := make([]byte, 20)
 	copy(callerBytes, callerAddr)
 
-	// Parse and transfer Value (payable contract support)
+	// Parse and transfer Value (payable contract support; forbidden on StaticCall)
 	callValue := new(big.Int)
 	if msg.Value != "" && msg.Value != "0" {
-		if v, ok := new(big.Int).SetString(msg.Value, 10); ok && v.Sign() > 0 {
+		v, ok := new(big.Int).SetString(msg.Value, 10)
+		if !ok || v.Sign() < 0 {
+			return nil, fmt.Errorf("invalid call value: %s", msg.Value)
+		}
+		if v.Sign() > 0 {
+			if msg.StaticCall {
+				return nil, fmt.Errorf("static call cannot transfer value")
+			}
 			callValue = v
 			valueCoins := sdk.NewCoins(sdk.NewCoin("uzrn", sdkmath.NewIntFromBigInt(callValue)))
 			if err := m.bankKeeper.SendCoinsFromAccountToModule(ctx, callerAddr, types.ModuleName, valueCoins); err != nil {
@@ -288,12 +296,15 @@ func (m msgServer) ScheduleExecution(goCtx context.Context, msg *types.MsgSchedu
 		return nil, types.ErrNotContractCreator
 	}
 
-	// Determine target block from condition
+	// Determine target block from condition (overflow-safe)
 	var executeAtBlock uint64
 	if cond := msg.Condition; cond != nil {
 		if bi := cond.GetBlockInterval(); bi != nil {
 			executeAtBlock = bi.StartHeight
 			if executeAtBlock == 0 {
+				if bi.EveryNBlocks > math.MaxUint64-currentBlock {
+					return nil, fmt.Errorf("schedule block interval overflow")
+				}
 				executeAtBlock = currentBlock + bi.EveryNBlocks
 			}
 		}
@@ -325,6 +336,7 @@ func (m msgServer) ScheduleExecution(goCtx context.Context, msg *types.MsgSchedu
 		Cancelled:       false,
 	}
 	m.SetSchedule(ctx, schedule)
+	m.snapshotScheduleCapabilities(ctx, msg.Scheduler, scheduleId, currentBlock)
 
 	ctx.EventManager().EmitEvent(sdk.NewEvent(
 		"zerone.bvm.execution_scheduled",
@@ -361,6 +373,14 @@ func (m msgServer) ScheduleContract(goCtx context.Context, msg *types.MsgSchedul
 	counter := m.GetNextScheduleId(ctx)
 	scheduleId := fmt.Sprintf("sched-%d-%d", currentBlock, counter)
 
+	maxGas := msg.MaxGas
+	if maxGas == 0 {
+		maxGas = params.MaxScheduleGas
+	}
+	if maxGas > types.MaxScheduledGasPerBlock {
+		maxGas = types.MaxScheduledGasPerBlock
+	}
+
 	schedule := &types.ContractSchedule{
 		ScheduleId:      scheduleId,
 		ContractAddress: msg.ContractAddress,
@@ -368,32 +388,12 @@ func (m msgServer) ScheduleContract(goCtx context.Context, msg *types.MsgSchedul
 		Method:          msg.Method,
 		Payload:         msg.Payload,
 		ExecuteAtBlock:  msg.ExecuteAtBlock,
-		MaxGas:          msg.MaxGas,
+		MaxGas:          maxGas,
 		Executed:        false,
 		Cancelled:       false,
 	}
 	m.SetSchedule(ctx, schedule)
-
-	// Snapshot caller's capabilities at schedule creation time (P1-2).
-	if m.authKeeper != nil {
-		var callerDID string
-		if did, didFound := m.authKeeper.GetAccountDID(ctx, msg.Caller); didFound {
-			callerDID = did
-		}
-		if callerDID != "" {
-			var caps types.SessionCapabilities
-			if sc, scFound := m.authKeeper.GetSessionCapabilities(ctx, msg.Caller, currentBlock); scFound {
-				caps = sc
-			} else {
-				// Identity/operational key → full access
-				caps = types.SessionCapabilities{
-					CanTransfer: true, CanStake: true,
-					CanSubmitClaims: true, CanVote: true,
-				}
-			}
-			m.SetScheduleCapabilities(ctx, scheduleId, caps)
-		}
-	}
+	m.snapshotScheduleCapabilities(ctx, msg.Caller, scheduleId, currentBlock)
 
 	ctx.EventManager().EmitEvent(sdk.NewEvent(
 		"zerone.bvm.contract_scheduled",
@@ -458,10 +458,38 @@ func (m msgServer) UpdateContractState(goCtx context.Context, msg *types.MsgUpda
 	return &types.MsgUpdateContractStateResponse{}, nil
 }
 
+// snapshotScheduleCapabilities persists the caller's effective session capabilities
+// at schedule creation time (P1-2) across both ScheduleExecution and ScheduleContract.
+func (k Keeper) snapshotScheduleCapabilities(ctx sdk.Context, caller, scheduleId string, currentBlock uint64) {
+	if k.authKeeper == nil {
+		return
+	}
+	callerDID, didFound := k.authKeeper.GetAccountDID(ctx, caller)
+	if !didFound || callerDID == "" {
+		return
+	}
+	var caps types.SessionCapabilities
+	if sc, scFound := k.authKeeper.GetSessionCapabilities(ctx, caller, currentBlock); scFound {
+		caps = sc
+	} else {
+		caps = types.SessionCapabilities{
+			CanTransfer: true, CanStake: true,
+			CanSubmitClaims: true, CanVote: true,
+		}
+	}
+	k.SetScheduleCapabilities(ctx, scheduleId, caps)
+}
+
 // UpdateParams updates module params (governance only).
 func (m msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdateParams) (*types.MsgUpdateParamsResponse, error) {
 	if m.GetAuthority() != msg.Authority {
 		return nil, fmt.Errorf("unauthorized: expected %s, got %s", m.GetAuthority(), msg.Authority)
+	}
+	if msg.Params == nil {
+		return nil, fmt.Errorf("params cannot be nil")
+	}
+	if err := msg.Params.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
 	}
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	m.SetParams(ctx, msg.Params)
@@ -555,6 +583,16 @@ func (k Keeper) ExecutePendingSchedules(ctx sdk.Context) {
 				}
 
 				stateDB := vm.NewMemoryStateDB()
+				// Pre-load persisted contract storage so scheduled executions observe live state.
+				schedContractBytes := []byte(schedule.ContractAddress)
+				k.IterateContractState(ctx, schedule.ContractAddress, func(key, value string) bool {
+					keyBytes, _ := hex.DecodeString(key)
+					valBytes, _ := hex.DecodeString(value)
+					if keyBytes != nil {
+						stateDB.SetStorage(schedContractBytes, keyBytes, valBytes)
+					}
+					return false
+				})
 				var host vm.HostFunctions
 				if k.knowledgeKeeper != nil || k.homeKeeper != nil {
 					host = &zeroneHost{kk: k.knowledgeKeeper, hk: k.homeKeeper, ctx: ctx}

@@ -22,7 +22,7 @@ func (k Keeper) BeginBlocker(ctx sdk.Context) {
 		if catCfg != nil {
 			reviewBlocks = catCfg.ReviewBlocks
 		}
-		if currentHeight >= lip.ReviewStartedBlock+reviewBlocks {
+		if currentHeight >= lip.ReviewStartedBlock && currentHeight-lip.ReviewStartedBlock >= reviewBlocks {
 			lip.Stage = types.StatusLastCall
 			lip.LastCallStartedBlock = currentHeight
 			k.SetLIP(ctx, lip)
@@ -41,7 +41,7 @@ func (k Keeper) BeginBlocker(ctx sdk.Context) {
 	// 2. Auto-advance "last_call" LIPs to "voting" after discussion_period_blocks.
 	lastCallLIPs := k.GetLIPsByStatus(ctx, types.StatusLastCall)
 	for _, lip := range lastCallLIPs {
-		if currentHeight >= lip.LastCallStartedBlock+params.DiscussionPeriodBlocks {
+		if currentHeight >= lip.LastCallStartedBlock && currentHeight-lip.LastCallStartedBlock >= params.DiscussionPeriodBlocks {
 			lip.Stage = types.StatusVoting
 			lip.VotingEndBlock = currentHeight + k.getEffectiveVotingPeriod(ctx, lip, params)
 			k.SetLIP(ctx, lip)
@@ -245,19 +245,19 @@ func (k Keeper) checkQuorumAndSupport(ctx sdk.Context, lip *types.LIP, params *t
 		}
 	}
 
-	// Quorum check: (totalVoted * 1_000_000) / totalBonded >= quorumThresholdBps
+	// Quorum check: (totalVoted * 1_000_000) / totalBonded >= quorumThresholdBps (exact big.Int comparison)
 	if totalBonded.Sign() > 0 {
-		actualBps := new(big.Int).Mul(totalVoted, big.NewInt(int64(types.BPSScale)))
+		actualBps := new(big.Int).Mul(totalVoted, new(big.Int).SetUint64(types.BPSScale))
 		actualBps.Div(actualBps, totalBonded)
-		quorumMet = actualBps.Uint64() >= params.QuorumThresholdBps
+		quorumMet = actualBps.Cmp(new(big.Int).SetUint64(params.QuorumThresholdBps)) >= 0
 	}
 
 	// Support check: (yesStake * 1_000_000) / (yesStake + noStake) >= supportThresholdBps
 	yesNoTotal := new(big.Int).Add(yesBig, noBig)
 	if yesNoTotal.Sign() > 0 {
-		supportBps := new(big.Int).Mul(yesBig, big.NewInt(int64(types.BPSScale)))
+		supportBps := new(big.Int).Mul(yesBig, new(big.Int).SetUint64(types.BPSScale))
 		supportBps.Div(supportBps, yesNoTotal)
-		passed = quorumMet && supportBps.Uint64() >= params.SupportThresholdBps
+		passed = quorumMet && supportBps.Cmp(new(big.Int).SetUint64(params.SupportThresholdBps)) >= 0
 	}
 
 	return quorumMet, passed
@@ -293,19 +293,19 @@ func (k Keeper) checkQuorumAndSupermajority(ctx sdk.Context, lip *types.LIP, par
 		}
 	}
 
-	// Quorum check: same as standard (33.4%).
+	// Quorum check: same as standard (33.4%), exact big.Int comparison.
 	if totalBonded.Sign() > 0 {
-		actualBps := new(big.Int).Mul(totalVoted, big.NewInt(int64(types.BPSScale)))
+		actualBps := new(big.Int).Mul(totalVoted, new(big.Int).SetUint64(types.BPSScale))
 		actualBps.Div(actualBps, totalBonded)
-		quorumMet = actualBps.Uint64() >= params.QuorumThresholdBps
+		quorumMet = actualBps.Cmp(new(big.Int).SetUint64(params.QuorumThresholdBps)) >= 0
 	}
 
 	// Supermajority: 66.7% of non-abstain votes.
 	yesNoTotal := new(big.Int).Add(yesBig, noBig)
 	if yesNoTotal.Sign() > 0 {
-		supportBps := new(big.Int).Mul(yesBig, big.NewInt(int64(types.BPSScale)))
+		supportBps := new(big.Int).Mul(yesBig, new(big.Int).SetUint64(types.BPSScale))
 		supportBps.Div(supportBps, yesNoTotal)
-		passed = quorumMet && supportBps.Uint64() >= types.TransitionSupermajorityBps
+		passed = quorumMet && supportBps.Cmp(new(big.Int).SetUint64(types.TransitionSupermajorityBps)) >= 0
 	}
 
 	return quorumMet, passed

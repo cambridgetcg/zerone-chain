@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 
 	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -33,21 +34,24 @@ func (k Keeper) CalculateDistribution(ctx context.Context, totalPayment *big.Int
 		split = types.DefaultRevenueSplit()
 	}
 
-	// Top-level split using 1M bps basis
-	providerShare := new(big.Int).Mul(totalPayment, big.NewInt(int64(split.ContributorBps)))
+	// Top-level split using unsigned 1M bps basis
+	providerShare := new(big.Int).Mul(totalPayment, new(big.Int).SetUint64(split.ContributorBps))
 	providerShare.Div(providerShare, bpsBasis)
 
-	protocolAllocation := new(big.Int).Mul(totalPayment, big.NewInt(int64(split.ProtocolBps)))
+	protocolAllocation := new(big.Int).Mul(totalPayment, new(big.Int).SetUint64(split.ProtocolBps))
 	protocolAllocation.Div(protocolAllocation, bpsBasis)
 
-	researchShare := new(big.Int).Mul(totalPayment, big.NewInt(int64(split.ResearchBps)))
+	researchShare := new(big.Int).Mul(totalPayment, new(big.Int).SetUint64(split.ResearchBps))
 	researchShare.Div(researchShare, bpsBasis)
 
-	// Burn = remainder (absorbs rounding dust)
+	// Burn = remainder (absorbs rounding dust; clamped >= 0 defensively)
 	burnTotal := new(big.Int).Set(totalPayment)
 	burnTotal.Sub(burnTotal, providerShare)
 	burnTotal.Sub(burnTotal, protocolAllocation)
 	burnTotal.Sub(burnTotal, researchShare)
+	if burnTotal.Sign() < 0 {
+		burnTotal.SetInt64(0)
+	}
 
 	// Split protocol allocation into 3 sub-pools
 	citationPoolTotal := new(big.Int).Mul(protocolAllocation, big.NewInt(KnowledgePoolShareOfProtocolBps))
@@ -94,9 +98,14 @@ func (k Keeper) calculateKnowledgePoolDistribution(ctx context.Context, poolTota
 		confidence, _ := k.knowledgeKeeper.GetFactConfidence(ctx, factId)
 		citations, _ := k.knowledgeKeeper.GetFactCitationCount(ctx, factId)
 
-		// weight = confidence * floor(log2(citations+1) + 1)
-		logFactor := uint64(math.Log2(float64(citations+1))) + 1
-		weight := new(big.Int).Mul(big.NewInt(int64(confidence)), big.NewInt(int64(logFactor)))
+		// Deterministic integer floor(log2(citations+1)) + 1 (overflow-free, no floating-point)
+		var logFactor uint64
+		if citations == math.MaxUint64 {
+			logFactor = 65
+		} else {
+			logFactor = uint64(bits.Len64(citations + 1))
+		}
+		weight := new(big.Int).Mul(new(big.Int).SetUint64(confidence), new(big.Int).SetUint64(logFactor))
 
 		if weight.Sign() <= 0 {
 			weight.SetInt64(1) // minimum weight
