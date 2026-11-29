@@ -39,6 +39,14 @@ func (m msgServer) CreatePool(goCtx context.Context, msg *types.MsgCreatePool) (
 		return nil, types.ErrMaxPoolsReached
 	}
 
+	// Denom sanity checks
+	if msg.DenomA == "" || msg.DenomB == "" {
+		return nil, types.ErrInvalidDenom
+	}
+	if msg.DenomA == msg.DenomB {
+		return nil, types.ErrSameDenom
+	}
+
 	// Check no existing pool for this denom pair
 	if existing := m.Keeper.GetPoolByDenoms(ctx, msg.DenomA, msg.DenomB); existing != nil {
 		return nil, types.ErrPoolAlreadyExists
@@ -63,6 +71,9 @@ func (m msgServer) CreatePool(goCtx context.Context, msg *types.MsgCreatePool) (
 	feeBps := msg.SwapFeeBps
 	if feeBps == 0 {
 		feeBps = params.DefaultSwapFeeBps
+	}
+	if feeBps >= 1_000_000 {
+		return nil, types.ErrInvalidSwapFee
 	}
 
 	// Transfer initial liquidity from creator to module
@@ -141,10 +152,13 @@ func (m msgServer) Swap(goCtx context.Context, msg *types.MsgSwap) (*types.MsgSw
 	if !found {
 		return nil, types.ErrPoolNotFound
 	}
-
 	if pool.Locked {
 		return nil, types.ErrPoolLocked
 	}
+	if pool.SwapFeeBps >= 1_000_000 {
+		return nil, types.ErrInvalidSwapFee
+	}
+	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 
 	// Determine swap direction
 	tokenIn := new(big.Int)
@@ -206,7 +220,6 @@ func (m msgServer) Swap(goCtx context.Context, msg *types.MsgSwap) (*types.MsgSw
 	}
 
 	// Transfer tokens
-	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 	if m.Keeper.bankKeeper != nil {
 		// Sender -> module (input)
 		inCoins := sdk.NewCoins(sdk.NewCoin(msg.TokenInDenom, sdkmath.NewIntFromBigInt(tokenIn)))
@@ -264,11 +277,19 @@ func (m msgServer) AddLiquidity(goCtx context.Context, msg *types.MsgAddLiquidit
 	if !found {
 		return nil, types.ErrPoolNotFound
 	}
+	if pool.Locked {
+		return nil, types.ErrPoolLocked
+	}
+	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 
 	desiredA := new(big.Int)
-	desiredA.SetString(msg.AmountA, 10)
+	if _, ok := desiredA.SetString(msg.AmountA, 10); !ok || desiredA.Sign() <= 0 {
+		return nil, types.ErrZeroAmount
+	}
 	desiredB := new(big.Int)
-	desiredB.SetString(msg.AmountB, 10)
+	if _, ok := desiredB.SetString(msg.AmountB, 10); !ok || desiredB.Sign() <= 0 {
+		return nil, types.ErrZeroAmount
+	}
 
 	reserveA := new(big.Int)
 	reserveA.SetString(pool.ReserveA, 10)
@@ -279,9 +300,15 @@ func (m msgServer) AddLiquidity(goCtx context.Context, msg *types.MsgAddLiquidit
 
 	// Calculate proportional deposit
 	actualA, actualB := CalculateProportionalDeposit(reserveA, reserveB, desiredA, desiredB)
+	if actualA.Sign() <= 0 || actualB.Sign() <= 0 {
+		return nil, types.ErrZeroAmount
+	}
 
 	// Calculate LP tokens
 	lpTokens := CalculateLPTokensForDeposit(reserveA, reserveB, actualA, actualB, totalSupply)
+	if lpTokens.Sign() <= 0 {
+		return nil, types.ErrZeroAmount
+	}
 
 	// Min LP check
 	if msg.MinLpTokens != "" {
@@ -293,7 +320,6 @@ func (m msgServer) AddLiquidity(goCtx context.Context, msg *types.MsgAddLiquidit
 	}
 
 	// Transfer tokens
-	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 	if m.Keeper.bankKeeper != nil {
 		if actualA.Sign() > 0 {
 			coinsA := sdk.NewCoins(sdk.NewCoin(pool.DenomA, sdkmath.NewIntFromBigInt(actualA)))
@@ -355,6 +381,10 @@ func (m msgServer) RemoveLiquidity(goCtx context.Context, msg *types.MsgRemoveLi
 	if !found {
 		return nil, types.ErrPoolNotFound
 	}
+	if pool.Locked {
+		return nil, types.ErrPoolLocked
+	}
+	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 
 	lpTokens := new(big.Int)
 	if _, ok := lpTokens.SetString(msg.LpTokens, 10); !ok || lpTokens.Sign() <= 0 {
@@ -390,8 +420,6 @@ func (m msgServer) RemoveLiquidity(goCtx context.Context, msg *types.MsgRemoveLi
 			return nil, types.ErrSlippageExceeded
 		}
 	}
-
-	senderAddr, _ := sdk.AccAddressFromBech32(msg.Sender)
 
 	// Burn LP tokens: user -> module -> burn
 	if m.Keeper.bankKeeper != nil {
@@ -448,6 +476,12 @@ func (m msgServer) RemoveLiquidity(goCtx context.Context, msg *types.MsgRemoveLi
 func (m msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdateParams) (*types.MsgUpdateParamsResponse, error) {
 	if m.Keeper.GetAuthority() != msg.Authority {
 		return nil, fmt.Errorf("unauthorized: expected %s, got %s", m.Keeper.GetAuthority(), msg.Authority)
+	}
+	if msg.Params == nil {
+		return nil, fmt.Errorf("params cannot be nil")
+	}
+	if msg.Params.DefaultSwapFeeBps >= 1_000_000 {
+		return nil, types.ErrInvalidSwapFee
 	}
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	m.Keeper.SetParams(ctx, msg.Params)

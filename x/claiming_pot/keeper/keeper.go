@@ -262,9 +262,8 @@ func CalculateClaimable(pot *types.ClaimingPot, currentBlock uint64) *big.Int {
 		return new(big.Int)
 	}
 
-	// Before cliff: nothing vested
-	cliffBlock := schedule.StartBlock + schedule.CliffBlocks
-	if currentBlock < cliffBlock {
+	// Before cliff: nothing vested (overflow-safe comparison against elapsed = currentBlock - StartBlock)
+	if schedule.CliffBlocks > currentBlock-schedule.StartBlock {
 		return new(big.Int)
 	}
 

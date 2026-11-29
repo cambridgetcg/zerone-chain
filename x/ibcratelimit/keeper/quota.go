@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -14,7 +15,7 @@ func (k Keeper) maybeResetWindow(ctx context.Context, rl *types.RateLimit) {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 	currentHeight := uint64(sdkCtx.BlockHeight())
 
-	if currentHeight >= rl.WindowStart+rl.WindowBlocks {
+	if currentHeight >= rl.WindowStart && currentHeight-rl.WindowStart >= rl.WindowBlocks {
 		rl.CurrentSend = "0"
 		rl.CurrentRecv = "0"
 		rl.WindowStart = currentHeight
@@ -24,6 +25,9 @@ func (k Keeper) maybeResetWindow(ctx context.Context, rl *types.RateLimit) {
 // CheckAndUpdateSendQuota checks and updates the send quota for a given channel/denom.
 // Returns an error if the send rate limit would be exceeded.
 func (k Keeper) CheckAndUpdateSendQuota(ctx context.Context, channelID, denom string, amount *big.Int) error {
+	if amount == nil || amount.Sign() < 0 {
+		return fmt.Errorf("invalid send quota amount: must be non-negative")
+	}
 	params := k.GetParams(ctx)
 	if !params.Enabled {
 		return nil
@@ -60,6 +64,9 @@ func (k Keeper) CheckAndUpdateSendQuota(ctx context.Context, channelID, denom st
 // CheckAndUpdateRecvQuota checks and updates the receive quota for a given channel/denom.
 // Returns an error if the receive rate limit would be exceeded.
 func (k Keeper) CheckAndUpdateRecvQuota(ctx context.Context, channelID, denom string, amount *big.Int) error {
+	if amount == nil || amount.Sign() < 0 {
+		return fmt.Errorf("invalid recv quota amount: must be non-negative")
+	}
 	params := k.GetParams(ctx)
 	if !params.Enabled {
 		return nil
@@ -95,6 +102,9 @@ func (k Keeper) CheckAndUpdateRecvQuota(ctx context.Context, channelID, denom st
 
 // ReverseSendQuota decrements the send counter when a packet is refunded (timeout or error ack).
 func (k Keeper) ReverseSendQuota(ctx context.Context, channelID, denom string, amount *big.Int) {
+	if amount == nil || amount.Sign() <= 0 {
+		return
+	}
 	rl, found := k.GetRateLimit(ctx, channelID, denom)
 	if !found {
 		return
@@ -122,7 +132,7 @@ func (k Keeper) ResetExpiredWindows(ctx context.Context) {
 
 	rateLimits := k.GetAllRateLimits(ctx)
 	for _, rl := range rateLimits {
-		if currentHeight >= rl.WindowStart+rl.WindowBlocks {
+		if currentHeight >= rl.WindowStart && currentHeight-rl.WindowStart >= rl.WindowBlocks {
 			rl.CurrentSend = "0"
 			rl.CurrentRecv = "0"
 			rl.WindowStart = currentHeight

@@ -333,9 +333,10 @@ func (m msgServer) EscalateDispute(goCtx context.Context, msg *types.MsgEscalate
 		return nil, fmt.Errorf("%w: %s", types.ErrDisputeNotFound, msg.DisputeId)
 	}
 
-	// Can only escalate from settled/draw outcomes or active arbitration
-	if dispute.Phase == types.DisputePhase_DISPUTE_PHASE_TIMED_OUT {
-		return nil, fmt.Errorf("%w: cannot escalate timed-out dispute (commitment 10: a timed-out dispute's record is closed; escalation must open a new dispute with its own forward-only lineage rather than re-animate one whose audit trail has already terminated)", types.ErrWrongPhase)
+	// Terminal phases (settled or timed-out) have already distributed their escrowed bonds
+	// and closed their audit trail — re-escalating them would allow double-draining the module escrow.
+	if dispute.Phase == types.DisputePhase_DISPUTE_PHASE_SETTLED || dispute.Phase == types.DisputePhase_DISPUTE_PHASE_TIMED_OUT {
+		return nil, fmt.Errorf("%w: cannot escalate %s dispute (commitment 10: a closed dispute's bond has already been settled; escalation must happen before terminal settlement)", types.ErrWrongPhase, dispute.Phase.String())
 	}
 
 	// Check max tier
@@ -343,11 +344,11 @@ func (m msgServer) EscalateDispute(goCtx context.Context, msg *types.MsgEscalate
 		return nil, types.ErrMaxTierReached
 	}
 
-	// Check escalation delay
+	// Check escalation delay (overflow-safe)
 	params := m.GetParams(ctx)
 	currentBlock := uint64(ctx.BlockHeight())
-	if currentBlock < dispute.CreatedAt+params.EscalationDelay {
-		return nil, fmt.Errorf("%w: must wait until block %d", types.ErrEscalationTooEarly, dispute.CreatedAt+params.EscalationDelay)
+	if currentBlock < dispute.CreatedAt || currentBlock-dispute.CreatedAt < params.EscalationDelay {
+		return nil, fmt.Errorf("%w: escalation delay of %d blocks not yet met", types.ErrEscalationTooEarly, params.EscalationDelay)
 	}
 
 	// Verify requester is a party
@@ -355,11 +356,37 @@ func (m msgServer) EscalateDispute(goCtx context.Context, msg *types.MsgEscalate
 		return nil, fmt.Errorf("%w: %s", types.ErrNotParty, msg.Requester)
 	}
 
-	// Escrow additional bond
+	// Upgrade tier config must exist and new combined bond must meet the target tier's MinBond.
+	newTier := dispute.Tier + 1
+	newTierCfg := types.GetTierConfig(params, newTier)
+	if newTierCfg == nil {
+		return nil, fmt.Errorf("tier %d config not found", newTier)
+	}
+
+	// Validate additional bond
 	additionalBond := new(big.Int)
 	if _, ok := additionalBond.SetString(msg.AdditionalBond, 10); !ok || additionalBond.Sign() <= 0 {
 		return nil, fmt.Errorf("%w: %s", types.ErrInvalidBond, msg.AdditionalBond)
 	}
+
+	existingBond := new(big.Int)
+	existingBond.SetString(dispute.Bond, 10)
+	newTotalBond := new(big.Int).Add(existingBond, additionalBond)
+
+	tierMinBond := new(big.Int)
+	if _, ok := tierMinBond.SetString(newTierCfg.MinBond, 10); ok && tierMinBond.Sign() > 0 && newTotalBond.Cmp(tierMinBond) < 0 {
+		return nil, fmt.Errorf("%w: combined bond %s below tier %d minimum %s", types.ErrInvalidBond, newTotalBond.String(), newTier, newTierCfg.MinBond)
+	}
+
+	// Guard uint64 overflow on new deadlines
+	if newTierCfg.EvidencePeriod > ^uint64(0)-currentBlock {
+		return nil, fmt.Errorf("evidence deadline overflow")
+	}
+	evidenceDeadline := currentBlock + newTierCfg.EvidencePeriod
+	if newTierCfg.VotingPeriod > ^uint64(0)-evidenceDeadline {
+		return nil, fmt.Errorf("voting deadline overflow")
+	}
+	votingDeadline := evidenceDeadline + newTierCfg.VotingPeriod
 
 	requesterAddr, err := sdk.AccAddressFromBech32(msg.Requester)
 	if err != nil {
@@ -371,13 +398,6 @@ func (m msgServer) EscalateDispute(goCtx context.Context, msg *types.MsgEscalate
 		return nil, fmt.Errorf("failed to escrow additional bond: %w", err)
 	}
 
-	// Upgrade tier
-	newTier := dispute.Tier + 1
-	newTierCfg := types.GetTierConfig(params, newTier)
-	if newTierCfg == nil {
-		return nil, fmt.Errorf("tier %d config not found", newTier)
-	}
-
 	// Select new arbiters for the escalated tier
 	newArbiters, err := m.SelectArbiters(ctx, int(newTierCfg.ArbiterCount), dispute.Challenger, dispute.Defender, currentBlock)
 	if err != nil {
@@ -386,17 +406,15 @@ func (m msgServer) EscalateDispute(goCtx context.Context, msg *types.MsgEscalate
 		return nil, err
 	}
 
-	// Update bond total
-	existingBond := new(big.Int)
-	existingBond.SetString(dispute.Bond, 10)
-	existingBond.Add(existingBond, additionalBond)
+	// Clear prior-tier votes so they cannot leak into the escalated tier's tally or block re-selected arbiters
+	m.DeleteVotesByDispute(ctx, dispute.Id)
 
 	dispute.Tier = newTier
-	dispute.Bond = existingBond.String()
+	dispute.Bond = newTotalBond.String()
 	dispute.Arbiters = newArbiters
 	dispute.Phase = types.DisputePhase_DISPUTE_PHASE_EVIDENCE_COMMIT
-	dispute.EvidenceDeadline = currentBlock + newTierCfg.EvidencePeriod
-	dispute.VotingDeadline = currentBlock + newTierCfg.EvidencePeriod + newTierCfg.VotingPeriod
+	dispute.EvidenceDeadline = evidenceDeadline
+	dispute.VotingDeadline = votingDeadline
 	m.SetDispute(ctx, dispute)
 
 	// Commitment 10 (forward-only audit): escalation re-enters evidence

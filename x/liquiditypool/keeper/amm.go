@@ -13,19 +13,27 @@ var bpsBasis = big.NewInt(1_000_000)
 //	effectiveIn = tokenIn * (1_000_000 - feeBps) / 1_000_000
 //	tokenOut = reserveOut * effectiveIn / (reserveIn + effectiveIn)
 func CalculateSwapOutput(reserveIn, reserveOut, tokenIn *big.Int, feeBps uint64) (tokenOut, feeAmount *big.Int) {
-	if reserveIn.Sign() <= 0 || reserveOut.Sign() <= 0 || tokenIn.Sign() <= 0 {
+	if reserveIn == nil || reserveOut == nil || tokenIn == nil ||
+		reserveIn.Sign() <= 0 || reserveOut.Sign() <= 0 || tokenIn.Sign() <= 0 ||
+		feeBps >= 1_000_000 {
 		return new(big.Int), new(big.Int)
 	}
 
-	// Fee deduction
-	feeAmount = new(big.Int).Mul(tokenIn, big.NewInt(int64(feeBps)))
+	// Fee deduction (unsigned feeBps < 1_000_000 prevents signed int64 wrap and >=100% fees)
+	feeAmount = new(big.Int).Mul(tokenIn, new(big.Int).SetUint64(feeBps))
 	feeAmount.Div(feeAmount, bpsBasis)
 
 	effectiveIn := new(big.Int).Sub(tokenIn, feeAmount)
+	if effectiveIn.Sign() <= 0 {
+		return new(big.Int), feeAmount
+	}
 
 	// dy = y * dx / (x + dx)
 	numerator := new(big.Int).Mul(reserveOut, effectiveIn)
 	denominator := new(big.Int).Add(reserveIn, effectiveIn)
+	if denominator.Sign() <= 0 {
+		return new(big.Int), feeAmount
+	}
 
 	tokenOut = new(big.Int).Div(numerator, denominator)
 	return tokenOut, feeAmount
@@ -35,10 +43,17 @@ func CalculateSwapOutput(reserveIn, reserveOut, tokenIn *big.Int, feeBps uint64)
 // For initial deposit: LP = sqrt(amountA * amountB)
 // For subsequent deposits: LP = totalSupply * min(amountA/reserveA, amountB/reserveB)
 func CalculateLPTokensForDeposit(reserveA, reserveB, amountA, amountB, totalSupply *big.Int) *big.Int {
+	if amountA == nil || amountB == nil || totalSupply == nil ||
+		amountA.Sign() <= 0 || amountB.Sign() <= 0 || totalSupply.Sign() < 0 {
+		return new(big.Int)
+	}
 	if totalSupply.Sign() == 0 {
 		// Initial deposit: LP = sqrt(amountA * amountB)
 		product := new(big.Int).Mul(amountA, amountB)
 		return new(big.Int).Sqrt(product)
+	}
+	if reserveA == nil || reserveB == nil || reserveA.Sign() <= 0 || reserveB.Sign() <= 0 {
+		return new(big.Int)
 	}
 
 	// Subsequent deposit: min(amountA/reserveA, amountB/reserveB) * totalSupply
@@ -64,6 +79,10 @@ func CalculateLPTokensForDeposit(reserveA, reserveB, amountA, amountB, totalSupp
 // amountA = reserveA * lpTokens / totalSupply
 // amountB = reserveB * lpTokens / totalSupply
 func CalculateWithdrawalAmounts(reserveA, reserveB, lpTokens, totalSupply *big.Int) (amountA, amountB *big.Int) {
+	if reserveA == nil || reserveB == nil || lpTokens == nil || totalSupply == nil ||
+		reserveA.Sign() < 0 || reserveB.Sign() < 0 || lpTokens.Sign() <= 0 || totalSupply.Sign() <= 0 {
+		return new(big.Int), new(big.Int)
+	}
 	amountA = new(big.Int).Mul(reserveA, lpTokens)
 	amountA.Div(amountA, totalSupply)
 
@@ -76,7 +95,10 @@ func CalculateWithdrawalAmounts(reserveA, reserveB, lpTokens, totalSupply *big.I
 // CalculateProportionalDeposit computes the actual deposit amounts to maintain pool ratio.
 // Given desired amountA and amountB, returns the actual amounts that maintain the ratio.
 func CalculateProportionalDeposit(reserveA, reserveB, desiredA, desiredB *big.Int) (actualA, actualB *big.Int) {
-	if reserveA.Sign() == 0 || reserveB.Sign() == 0 {
+	if desiredA == nil || desiredB == nil || desiredA.Sign() <= 0 || desiredB.Sign() <= 0 {
+		return new(big.Int), new(big.Int)
+	}
+	if reserveA == nil || reserveB == nil || reserveA.Sign() <= 0 || reserveB.Sign() <= 0 {
 		return new(big.Int).Set(desiredA), new(big.Int).Set(desiredB)
 	}
 

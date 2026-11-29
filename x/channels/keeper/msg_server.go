@@ -63,6 +63,13 @@ func (m msgServer) OpenChannel(goCtx context.Context, msg *types.MsgOpenChannel)
 	if err != nil {
 		return nil, fmt.Errorf("invalid payer address: %w", err)
 	}
+	if _, err := sdk.AccAddressFromBech32(msg.Receiver); err != nil {
+		return nil, fmt.Errorf("invalid receiver address: %w", err)
+	}
+	currentBlock := uint64(ctx.BlockHeight())
+	if msg.TimeoutBlocks > ^uint64(0)-currentBlock {
+		return nil, types.ErrChannelDurationExceeded.Wrap("channel expiry block overflow")
+	}
 	depositCoins := sdk.NewCoins(sdk.NewCoin("uzrn", sdkmath.NewIntFromBigInt(deposit)))
 	if m.Keeper.bankKeeper != nil {
 		if err := m.Keeper.bankKeeper.SendCoinsFromAccountToModule(ctx, payerAddr, types.ModuleName, depositCoins); err != nil {
@@ -258,10 +265,21 @@ func (m msgServer) CloseChannel(goCtx context.Context, msg *types.MsgCloseChanne
 		return nil, types.ErrInvalidSignature.Wrap(err.Error())
 	}
 
+	// Validate monotonic nonce (prevent stale-state replay downgrade)
+	if msg.FinalNonce < ch.Nonce {
+		return nil, types.ErrInvalidNonce.Wrapf("final nonce %d < current channel nonce %d", msg.FinalNonce, ch.Nonce)
+	}
+
 	// Validate final spent
 	spent, ok := new(big.Int).SetString(msg.FinalSpent, 10)
 	if !ok || spent.Sign() < 0 {
 		return nil, fmt.Errorf("invalid final spent: must be non-negative")
+	}
+	if msg.FinalNonce == ch.Nonce {
+		currentSpent, _ := new(big.Int).SetString(ch.Spent, 10)
+		if currentSpent != nil && spent.Cmp(currentSpent) < 0 {
+			return nil, types.ErrInvalidNonce.Wrapf("final spent %s < on-chain spent %s at nonce %d", spent.String(), currentSpent.String(), ch.Nonce)
+		}
 	}
 	deposited, _ := new(big.Int).SetString(ch.Deposited, 10)
 	if spent.Cmp(deposited) > 0 {
@@ -340,10 +358,21 @@ func (m msgServer) DisputeChannel(goCtx context.Context, msg *types.MsgDisputeCh
 		return nil, types.ErrInvalidSignature.Wrap(err.Error())
 	}
 
+	// Validate monotonic nonce against on-chain channel state (prevent stale-state dispute downgrade)
+	if msg.ClaimedNonce < ch.Nonce {
+		return nil, types.ErrInvalidNonce.Wrapf("claimed nonce %d < current channel nonce %d", msg.ClaimedNonce, ch.Nonce)
+	}
+
 	// Validate claimed spent
 	claimedSpent, ok := new(big.Int).SetString(msg.ClaimedSpent, 10)
 	if !ok || claimedSpent.Sign() < 0 {
 		return nil, types.ErrSpentExceedsDeposit.Wrap("claimed spent must be non-negative")
+	}
+	if msg.ClaimedNonce == ch.Nonce {
+		currentSpent, _ := new(big.Int).SetString(ch.Spent, 10)
+		if currentSpent != nil && claimedSpent.Cmp(currentSpent) < 0 {
+			return nil, types.ErrInvalidNonce.Wrapf("claimed spent %s < on-chain spent %s at nonce %d", claimedSpent.String(), currentSpent.String(), ch.Nonce)
+		}
 	}
 	deposited, _ := new(big.Int).SetString(ch.Deposited, 10)
 	if deposited != nil && claimedSpent.Cmp(deposited) > 0 {
@@ -358,9 +387,13 @@ func (m msgServer) DisputeChannel(goCtx context.Context, msg *types.MsgDisputeCh
 		}
 	}
 
-	// Set channel to disputed
+	// Set channel to disputed (overflow-safe deadline)
+	currentBlock := uint64(ctx.BlockHeight())
+	if params.DisputeWindowBlocks > ^uint64(0)-currentBlock {
+		return nil, fmt.Errorf("dispute deadline overflow")
+	}
 	ch.Status = types.ChannelStatusDisputed
-	deadline := uint64(ctx.BlockHeight()) + params.DisputeWindowBlocks
+	deadline := currentBlock + params.DisputeWindowBlocks
 	ch.DisputeDeadline = deadline
 	ch.DisputeNonce = msg.ClaimedNonce
 	m.Keeper.SetChannel(ctx, ch)
@@ -457,6 +490,12 @@ func (m msgServer) ClaimExpired(goCtx context.Context, msg *types.MsgClaimExpire
 func (m msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdateParams) (*types.MsgUpdateParamsResponse, error) {
 	if m.Keeper.GetAuthority() != msg.Authority {
 		return nil, fmt.Errorf("unauthorized: expected %s, got %s", m.Keeper.GetAuthority(), msg.Authority)
+	}
+	if msg.Params == nil {
+		return nil, fmt.Errorf("params cannot be nil")
+	}
+	if err := msg.Params.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
 	}
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	m.Keeper.SetParams(ctx, msg.Params)
