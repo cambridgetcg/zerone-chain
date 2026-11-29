@@ -39,8 +39,12 @@ func (k Keeper) AggregateVerificationResult(ctx context.Context, round *types.Ve
 		return nil, err
 	}
 
-	// Count stake-weighted accept/reject/malformed votes from reveals
-	var acceptStake, rejectStake, malformedStake, totalVoteStake uint64
+	// Count stake-weighted accept/reject/malformed votes from reveals using
+	// arbitrary-precision integers so high-stake coalitions cannot wrap uint64.
+	acceptStake := new(big.Int)
+	rejectStake := new(big.Int)
+	malformedStake := new(big.Int)
+	totalVoteStake := new(big.Int)
 
 	for _, reveal := range round.Reveals {
 		var stake uint64
@@ -64,14 +68,15 @@ func (k Keeper) AggregateVerificationResult(ctx context.Context, round *types.Ve
 			}
 		}
 
-		totalVoteStake += stake
+		stakeBig := new(big.Int).SetUint64(stake)
+		totalVoteStake.Add(totalVoteStake, stakeBig)
 		switch reveal.Vote {
 		case "accept":
-			acceptStake += stake
+			acceptStake.Add(acceptStake, stakeBig)
 		case "reject":
-			rejectStake += stake
+			rejectStake.Add(rejectStake, stakeBig)
 		case "malformed":
-			malformedStake += stake
+			malformedStake.Add(malformedStake, stakeBig)
 		}
 	}
 
@@ -101,10 +106,11 @@ func (k Keeper) AggregateVerificationResult(ctx context.Context, round *types.Ve
 
 	// Calculate vote ratios (BPS scale)
 	var acceptRatio, rejectRatio, malformedRatio uint64
-	if totalVoteStake > 0 {
-		acceptRatio = safeMulDiv(acceptStake, 1_000_000, totalVoteStake)
-		rejectRatio = safeMulDiv(rejectStake, 1_000_000, totalVoteStake)
-		malformedRatio = safeMulDiv(malformedStake, 1_000_000, totalVoteStake)
+	if totalVoteStake.Sign() > 0 {
+		bpsBig := big.NewInt(1_000_000)
+		acceptRatio = new(big.Int).Div(new(big.Int).Mul(acceptStake, bpsBig), totalVoteStake).Uint64()
+		rejectRatio = new(big.Int).Div(new(big.Int).Mul(rejectStake, bpsBig), totalVoteStake).Uint64()
+		malformedRatio = new(big.Int).Div(new(big.Int).Mul(malformedStake, bpsBig), totalVoteStake).Uint64()
 	}
 
 	// Count raw headcount by vote for the T1 headcount-floor check below.
