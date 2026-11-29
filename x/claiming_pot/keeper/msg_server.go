@@ -250,6 +250,9 @@ func (m msgServer) UpdatePotParams(goCtx context.Context, msg *types.MsgUpdatePo
 	if m.GetAuthority() != msg.Authority {
 		return nil, fmt.Errorf("%w: expected %s, got %s", types.ErrUnauthorized, m.GetAuthority(), msg.Authority)
 	}
+	if msg.Params == nil {
+		return nil, fmt.Errorf("%w: params cannot be nil", types.ErrInvalidConfig)
+	}
 
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	m.SetParams(ctx, msg.Params)
@@ -304,7 +307,7 @@ func (m msgServer) checkEligibility(ctx context.Context, claimant string, pot *t
 		}
 		sdkCtx := sdk.UnwrapSDKContext(ctx)
 		currentBlock := uint64(sdkCtx.BlockHeight())
-		if regBlock == 0 || currentBlock-regBlock < elig.MinRegistrationAge {
+		if regBlock == 0 || currentBlock < regBlock || currentBlock-regBlock < elig.MinRegistrationAge {
 			return fmt.Errorf("%w: registration age insufficient", types.ErrIneligible)
 		}
 	}

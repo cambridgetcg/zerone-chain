@@ -377,6 +377,26 @@ func (k Keeper) GetVotesByDispute(ctx context.Context, disputeID string) []*type
 	return votes
 }
 
+// DeleteVotesByDispute removes all votes for a dispute (used when escalating to a new tier).
+func (k Keeper) DeleteVotesByDispute(ctx context.Context, disputeID string) {
+	kvStore := k.storeService.OpenKVStore(ctx)
+	prefix := types.VoteByDisputePrefix(disputeID)
+	iter, err := kvStore.Iterator(prefix, prefixEndBytes(prefix))
+	if err != nil {
+		return
+	}
+	var keys [][]byte
+	for ; iter.Valid(); iter.Next() {
+		keyCopy := make([]byte, len(iter.Key()))
+		copy(keyCopy, iter.Key())
+		keys = append(keys, keyCopy)
+	}
+	iter.Close()
+	for _, key := range keys {
+		_ = kvStore.Delete(key)
+	}
+}
+
 // ---------- Arbiter Selection ----------
 
 // SelectArbiters selects arbiters for a dispute from qualified validators.

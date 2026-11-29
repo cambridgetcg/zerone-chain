@@ -26,7 +26,7 @@ func (m *MsgCreatePool) ValidateBasic() error {
 	if _, ok := amtB.SetString(m.AmountB, 10); !ok || amtB.Sign() <= 0 {
 		return ErrZeroAmount
 	}
-	if m.SwapFeeBps > 1_000_000 {
+	if m.SwapFeeBps >= 1_000_000 {
 		return ErrInvalidSwapFee
 	}
 	return nil

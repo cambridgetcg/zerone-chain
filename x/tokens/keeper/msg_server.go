@@ -43,14 +43,14 @@ func (s *msgServer) CreateToken(goCtx context.Context, msg *types.MsgCreateToken
 
 	initialSupply := new(big.Int)
 	if msg.InitialSupply != "" {
-		if _, ok := initialSupply.SetString(msg.InitialSupply, 10); !ok {
+		if _, ok := initialSupply.SetString(msg.InitialSupply, 10); !ok || initialSupply.Sign() < 0 {
 			return nil, types.ErrInvalidAmount
 		}
 	}
 
 	maxSupply := new(big.Int)
 	if msg.MaxSupply != "" {
-		if _, ok := maxSupply.SetString(msg.MaxSupply, 10); !ok {
+		if _, ok := maxSupply.SetString(msg.MaxSupply, 10); !ok || maxSupply.Sign() < 0 {
 			return nil, types.ErrInvalidAmount
 		}
 	}

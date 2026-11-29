@@ -59,11 +59,17 @@ func (k msgServer) ProposeHalt(goCtx context.Context, msg *types.MsgProposeHalt)
 		return nil, fmt.Errorf("%w: epoch proposal limit reached", types.ErrProposalLimitExceeded)
 	}
 
-	// Cooldown.
+	// Cooldown (underflow-safe).
 	currentBlock := uint64(ctx.BlockHeight())
 	lastBlock := k.GetLastProposalBlock(goCtx)
-	if lastBlock > 0 && (currentBlock-lastBlock) < params.CooldownBlocks {
-		return nil, fmt.Errorf("%w: %d blocks remaining", types.ErrCooldownActive, params.CooldownBlocks-(currentBlock-lastBlock))
+	if lastBlock > 0 && (currentBlock < lastBlock || (currentBlock-lastBlock) < params.CooldownBlocks) {
+		var remaining uint64
+		if currentBlock < lastBlock {
+			remaining = params.CooldownBlocks
+		} else {
+			remaining = params.CooldownBlocks - (currentBlock - lastBlock)
+		}
+		return nil, fmt.Errorf("%w: %d blocks remaining", types.ErrCooldownActive, remaining)
 	}
 
 	proposalId := fmt.Sprintf("halt-%d-%s", ctx.BlockHeight(), msg.Proposer)
@@ -120,6 +126,9 @@ func (k msgServer) VoteHalt(goCtx context.Context, msg *types.MsgVoteHalt) (*typ
 	}
 
 	if ceremony.Phase == string(types.PhasePrecommit) {
+		if !msg.Approve {
+			return nil, fmt.Errorf("%w: precommit vote requires approve=true", types.ErrInvalidPhase)
+		}
 		err := k.AddPrecommit(goCtx, msg.ProposalId, &types.EmergencyPrecommit{Voter: msg.Voter})
 		if err != nil {
 			return nil, err
@@ -176,7 +185,10 @@ func (k msgServer) ProposeRevert(goCtx context.Context, msg *types.MsgProposeRev
 	}
 
 	currentBlock := uint64(ctx.BlockHeight())
-	if currentBlock > msg.RevertToHeight && (currentBlock-msg.RevertToHeight) > params.MaxRevertDepth {
+	if msg.RevertToHeight == 0 || msg.RevertToHeight >= currentBlock {
+		return nil, fmt.Errorf("%w: revert target height %d must be strictly less than current height %d", types.ErrRevertDepthExceeded, msg.RevertToHeight, currentBlock)
+	}
+	if (currentBlock - msg.RevertToHeight) > params.MaxRevertDepth {
 		return nil, fmt.Errorf("%w: depth %d exceeds max %d", types.ErrRevertDepthExceeded, currentBlock-msg.RevertToHeight, params.MaxRevertDepth)
 	}
 
@@ -231,6 +243,9 @@ func (k msgServer) VoteRevert(goCtx context.Context, msg *types.MsgVoteRevert) (
 	}
 
 	if ceremony.Phase == string(types.PhasePrecommit) {
+		if !msg.Approve {
+			return nil, fmt.Errorf("%w: precommit vote requires approve=true", types.ErrInvalidPhase)
+		}
 		err := k.AddPrecommit(goCtx, msg.ProposalId, &types.EmergencyPrecommit{Voter: msg.Voter})
 		if err != nil {
 			return nil, err
@@ -333,6 +348,9 @@ func (k msgServer) VoteResume(goCtx context.Context, msg *types.MsgVoteResume) (
 	}
 
 	if ceremony.Phase == string(types.PhasePrecommit) {
+		if !msg.Approve {
+			return nil, fmt.Errorf("%w: precommit vote requires approve=true", types.ErrInvalidPhase)
+		}
 		err := k.AddPrecommit(goCtx, msg.ProposalId, &types.EmergencyPrecommit{Voter: msg.Voter})
 		if err != nil {
 			return nil, err
