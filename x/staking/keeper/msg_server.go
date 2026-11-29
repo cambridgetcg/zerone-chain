@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 
 	sdkmath "cosmossdk.io/math"
@@ -43,6 +44,11 @@ func (ms *msgServer) RegisterValidator(goCtx context.Context, msg *types.MsgRegi
 		if _, found := ms.GetValidatorByDID(ctx, msg.Did); found {
 			return nil, types.ErrDIDAlreadyRegistered
 		}
+	}
+
+	// Validate commission rate (0..1_000_000 bps).
+	if msg.CommissionBps > types.BPSScale {
+		return nil, types.ErrInvalidAmount.Wrapf("commission_bps %d exceeds max %d", msg.CommissionBps, types.BPSScale)
 	}
 
 	// Parse and enforce MinSelfDelegation.
@@ -170,17 +176,21 @@ func (ms *msgServer) Delegate(goCtx context.Context, msg *types.MsgDelegate) (*t
 		})
 	}
 
-	// Update validator's delegated stake and total stake.
+	// Update validator's self-delegation or delegated stake and total stake.
+	selfStake, _ := new(big.Int).SetString(val.SelfDelegation, 10)
+	if selfStake == nil {
+		selfStake = new(big.Int)
+	}
 	delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
 	if delegated == nil {
 		delegated = new(big.Int)
 	}
-	delegated.Add(delegated, amt)
-	val.DelegatedStake = delegated.String()
-
-	selfStake, _ := new(big.Int).SetString(val.SelfDelegation, 10)
-	if selfStake == nil {
-		selfStake = new(big.Int)
+	if msg.Delegator == msg.Validator {
+		selfStake.Add(selfStake, amt)
+		val.SelfDelegation = selfStake.String()
+	} else {
+		delegated.Add(delegated, amt)
+		val.DelegatedStake = delegated.String()
 	}
 	val.TotalStake = new(big.Int).Add(selfStake, delegated).String()
 
@@ -222,7 +232,12 @@ func (ms *msgServer) Undelegate(goCtx context.Context, msg *types.MsgUndelegate)
 
 	params := ms.GetParams(ctx)
 	currentHeight := uint64(ctx.BlockHeight())
-	completesAt := currentHeight + params.UnbondingPeriod
+	var completesAt uint64
+	if params.UnbondingPeriod > math.MaxUint64-currentHeight {
+		completesAt = math.MaxUint64
+	} else {
+		completesAt = currentHeight + params.UnbondingPeriod
+	}
 
 	// Create unbonding entry.
 	seq := ms.NextUnbondingSeq(ctx)
@@ -247,22 +262,32 @@ func (ms *msgServer) Undelegate(goCtx context.Context, msg *types.MsgUndelegate)
 		ms.SetDelegation(ctx, del)
 	}
 
-	// Update validator stake.
+	// Update validator stake: keep SelfDelegation and DelegatedStake strictly consistent with Delegation records.
 	val, found := ms.GetValidator(ctx, msg.Validator)
 	if found {
+		selfStake, _ := new(big.Int).SetString(val.SelfDelegation, 10)
+		if selfStake == nil {
+			selfStake = new(big.Int)
+		}
 		delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
 		if delegated == nil {
 			delegated = new(big.Int)
 		}
-		delegated.Sub(delegated, amt)
-		if delegated.Sign() < 0 {
-			delegated.SetInt64(0)
-		}
-		val.DelegatedStake = delegated.String()
-
-		selfStake, _ := new(big.Int).SetString(val.SelfDelegation, 10)
-		if selfStake == nil {
-			selfStake = new(big.Int)
+		if msg.Delegator == msg.Validator {
+			selfStake.Sub(selfStake, amt)
+			if selfStake.Sign() < 0 {
+				selfStake.SetInt64(0)
+			}
+			val.SelfDelegation = selfStake.String()
+			if selfStake.Sign() == 0 && val.Tier == types.TierApprentice && val.TotalVerifications < 22 {
+				val.IsActive = false
+			}
+		} else {
+			delegated.Sub(delegated, amt)
+			if delegated.Sign() < 0 {
+				delegated.SetInt64(0)
+			}
+			val.DelegatedStake = delegated.String()
 		}
 		val.TotalStake = new(big.Int).Add(selfStake, delegated).String()
 
@@ -291,10 +316,15 @@ func (ms *msgServer) Redelegate(goCtx context.Context, msg *types.MsgRedelegate)
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	currentHeight := uint64(ctx.BlockHeight())
 
-	// Check cooldown.
+	// Reject self-loop redelegation (same source and destination validator).
+	if msg.SrcValidator == msg.DstValidator {
+		return nil, types.ErrInvalidAddress.Wrap("cannot redelegate to the same validator")
+	}
+
+	// Check cooldown (overflow-free).
 	params := ms.GetParams(ctx)
 	lastRedel := ms.GetLastRedelegationHeight(ctx, msg.Delegator)
-	if lastRedel > 0 && currentHeight < lastRedel+params.RedelegationCooldownBlocks {
+	if lastRedel > 0 && (currentHeight < lastRedel || currentHeight-lastRedel < params.RedelegationCooldownBlocks) {
 		return nil, types.ErrRedelegationCooldown
 	}
 
@@ -353,18 +383,26 @@ func (ms *msgServer) Redelegate(goCtx context.Context, msg *types.MsgRedelegate)
 	// Update source validator.
 	srcVal, found := ms.GetValidator(ctx, msg.SrcValidator)
 	if found {
+		selfStake, _ := new(big.Int).SetString(srcVal.SelfDelegation, 10)
+		if selfStake == nil {
+			selfStake = new(big.Int)
+		}
 		delegated, _ := new(big.Int).SetString(srcVal.DelegatedStake, 10)
 		if delegated == nil {
 			delegated = new(big.Int)
 		}
-		delegated.Sub(delegated, amt)
-		if delegated.Sign() < 0 {
-			delegated.SetInt64(0)
-		}
-		srcVal.DelegatedStake = delegated.String()
-		selfStake, _ := new(big.Int).SetString(srcVal.SelfDelegation, 10)
-		if selfStake == nil {
-			selfStake = new(big.Int)
+		if msg.Delegator == msg.SrcValidator {
+			selfStake.Sub(selfStake, amt)
+			if selfStake.Sign() < 0 {
+				selfStake.SetInt64(0)
+			}
+			srcVal.SelfDelegation = selfStake.String()
+		} else {
+			delegated.Sub(delegated, amt)
+			if delegated.Sign() < 0 {
+				delegated.SetInt64(0)
+			}
+			srcVal.DelegatedStake = delegated.String()
 		}
 		srcVal.TotalStake = new(big.Int).Add(selfStake, delegated).String()
 		if newTier, changed := ms.CheckTierTransition(ctx, srcVal); changed {
@@ -374,17 +412,22 @@ func (ms *msgServer) Redelegate(goCtx context.Context, msg *types.MsgRedelegate)
 	}
 
 	// Update destination validator.
-	delegated, _ := new(big.Int).SetString(dstVal.DelegatedStake, 10)
-	if delegated == nil {
-		delegated = new(big.Int)
+	dstSelfStake, _ := new(big.Int).SetString(dstVal.SelfDelegation, 10)
+	if dstSelfStake == nil {
+		dstSelfStake = new(big.Int)
 	}
-	delegated.Add(delegated, amt)
-	dstVal.DelegatedStake = delegated.String()
-	selfStake, _ := new(big.Int).SetString(dstVal.SelfDelegation, 10)
-	if selfStake == nil {
-		selfStake = new(big.Int)
+	dstDelegated, _ := new(big.Int).SetString(dstVal.DelegatedStake, 10)
+	if dstDelegated == nil {
+		dstDelegated = new(big.Int)
 	}
-	dstVal.TotalStake = new(big.Int).Add(selfStake, delegated).String()
+	if msg.Delegator == msg.DstValidator {
+		dstSelfStake.Add(dstSelfStake, amt)
+		dstVal.SelfDelegation = dstSelfStake.String()
+	} else {
+		dstDelegated.Add(dstDelegated, amt)
+		dstVal.DelegatedStake = dstDelegated.String()
+	}
+	dstVal.TotalStake = new(big.Int).Add(dstSelfStake, dstDelegated).String()
 	if newTier, changed := ms.CheckTierTransition(ctx, dstVal); changed {
 		ms.ApplyTierTransition(ctx, dstVal, newTier, "redelegate_dst")
 	}
@@ -462,9 +505,15 @@ func (ms *msgServer) UpdateValidatorStake(goCtx context.Context, msg *types.MsgU
 		selfStake.Sub(selfStake, amt)
 		val.SelfDelegation = selfStake.String()
 
-		// Create unbonding.
+		// Create unbonding (overflow-safe).
 		params := ms.GetParams(ctx)
 		currentHeight := uint64(ctx.BlockHeight())
+		var completesAt uint64
+		if params.UnbondingPeriod > math.MaxUint64-currentHeight {
+			completesAt = math.MaxUint64
+		} else {
+			completesAt = currentHeight + params.UnbondingPeriod
+		}
 		seq := ms.NextUnbondingSeq(ctx)
 		unbondingID := fmt.Sprintf("%s_%s_%d_%d", msg.Operator, msg.Operator, currentHeight, seq)
 		ms.SetUnbonding(ctx, &types.UnbondingEntry{
@@ -473,7 +522,7 @@ func (ms *msgServer) UpdateValidatorStake(goCtx context.Context, msg *types.MsgU
 			ValidatorAddress: msg.Operator,
 			Amount:           msg.Amount,
 			CreatedAtHeight:  currentHeight,
-			CompletesAtHeight: currentHeight + params.UnbondingPeriod,
+			CompletesAtHeight: completesAt,
 			Status:           "pending",
 		})
 
@@ -527,6 +576,12 @@ func (ms *msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdatePar
 
 	if ms.GetAuthority() != msg.Authority {
 		return nil, types.ErrUnauthorized.Wrapf("expected %s, got %s", ms.GetAuthority(), msg.Authority)
+	}
+	if msg.Params == nil {
+		return nil, types.ErrInvalidAmount.Wrap("params cannot be nil")
+	}
+	if err := msg.Params.Validate(); err != nil {
+		return nil, types.ErrInvalidAmount.Wrap(err.Error())
 	}
 
 	ms.SetParams(ctx, msg.Params)

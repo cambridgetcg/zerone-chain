@@ -873,6 +873,9 @@ func (interp *Interpreter) executeOpcode(op byte, bytecode []byte, ctx *Executio
 		retLength, _ := interp.stack.Pop()
 
 		targetAddr := WordToBytes20(addrWord)
+		if ctx.Mode == ModeStaticCall && valueWord.Sign() > 0 {
+			return errorResult(ErrCodeStaticStateChange, "value transfer in static call")
+		}
 		callData := interp.memory.Read(int(argsOffset.Uint64()), int(argsLength.Uint64()))
 		gasForward := CalculateForwardGas(interp.gas.Remaining(), gasWord.Uint64())
 
@@ -1101,6 +1104,15 @@ func ExecuteCall(
 		return &ExecutionResult{Success: true, ReturnData: nil, GasUsed: 0}
 	}
 
+	if callerCtx.Mode == ModeStaticCall && (mode == ModeCreate || (value != nil && value.Sign() > 0)) {
+		return errorResult(ErrCodeStaticStateChange, "state modification in static call")
+	}
+
+	effectiveMode := mode
+	if callerCtx.Mode == ModeStaticCall {
+		effectiveMode = ModeStaticCall
+	}
+
 	subCtx := &ExecutionContext{
 		Caller:             caller,
 		Origin:             callerCtx.Origin,
@@ -1111,7 +1123,7 @@ func ExecuteCall(
 		GasLimit:           gasForward,
 		Value:              value,
 		CallData:           callData,
-		Mode:               mode,
+		Mode:               effectiveMode,
 		Bytecode:           bytecodeToRun,
 		ChainID:            callerCtx.ChainID,
 		Coinbase:           callerCtx.Coinbase,
@@ -1119,6 +1131,8 @@ func ExecuteCall(
 		BaseFee:            callerCtx.BaseFee,
 		ContractBvmVersion: callerCtx.ContractBvmVersion,
 		GasSchedule:        callerCtx.GasSchedule,
+		CallerDID:          callerCtx.CallerDID,
+		Capabilities:       callerCtx.Capabilities,
 	}
 
 	subInterp := NewInterpreter()

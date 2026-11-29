@@ -286,6 +286,9 @@ func (k msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdateParam
 	if msg.Params == nil {
 		return nil, fmt.Errorf("params cannot be nil")
 	}
+	if err := msg.Params.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
 	k.SetParams(ctx, msg.Params)
 
 	ctx.EventManager().EmitEvent(

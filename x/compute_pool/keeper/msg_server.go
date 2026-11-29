@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 
 	sdkmath "cosmossdk.io/math"
@@ -195,10 +196,14 @@ func (k msgServer) UpdatePrice(goCtx context.Context, msg *types.MsgUpdatePrice)
 		return nil, fmt.Errorf("%w: max %s, got %s", types.ErrPriceExceedsCeiling, params.MaxPricePerCu, msg.NewPrice)
 	}
 
-	// Set pending price change.
+	// Set pending price change (overflow-safe).
 	currentBlock := uint64(ctx.BlockHeight())
 	provider.PendingPrice = msg.NewPrice
-	provider.PriceChangeAt = currentBlock + params.PriceChangeDelayBlocks
+	if params.PriceChangeDelayBlocks > math.MaxUint64-currentBlock {
+		provider.PriceChangeAt = math.MaxUint64
+	} else {
+		provider.PriceChangeAt = currentBlock + params.PriceChangeDelayBlocks
+	}
 	k.SetProvider(ctx, provider)
 
 	ctx.EventManager().EmitEvent(

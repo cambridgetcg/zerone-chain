@@ -491,6 +491,59 @@ func (k Keeper) RecordVerification(ctx sdk.Context, validatorAddr string, correc
 	k.SetValidator(ctx, val)
 }
 
+// reduceDelegationsAfterSlash keeps Delegation KVStore records strictly bounded by remaining
+// post-slash SelfDelegation and DelegatedStake so slashed stake cannot be undelegated from escrow.
+func (k Keeper) reduceDelegationsAfterSlash(ctx sdk.Context, validatorAddr string, selfSlash, delegatedSlash, preDelegated *big.Int) {
+	if selfSlash != nil && selfSlash.Sign() > 0 {
+		if del, found := k.GetDelegation(ctx, validatorAddr, validatorAddr); found {
+			existing, ok := new(big.Int).SetString(del.Amount, 10)
+			if !ok || existing.Cmp(selfSlash) <= 0 {
+				k.DeleteDelegation(ctx, validatorAddr, validatorAddr)
+			} else {
+				del.Amount = new(big.Int).Sub(existing, selfSlash).String()
+				k.SetDelegation(ctx, del)
+			}
+		}
+	}
+	if delegatedSlash != nil && delegatedSlash.Sign() > 0 && preDelegated != nil && preDelegated.Sign() > 0 {
+		var external []*types.Delegation
+		for _, del := range k.GetDelegationsForValidator(ctx, validatorAddr) {
+			if del.DelegatorAddress == validatorAddr {
+				continue
+			}
+			external = append(external, del)
+		}
+		remainingToSlash := new(big.Int).Set(delegatedSlash)
+		for i, del := range external {
+			if remainingToSlash.Sign() <= 0 {
+				break
+			}
+			existing, ok := new(big.Int).SetString(del.Amount, 10)
+			if !ok || existing.Sign() <= 0 {
+				continue
+			}
+			var cut *big.Int
+			if i == len(external)-1 {
+				cut = new(big.Int).Set(remainingToSlash)
+			} else {
+				cut = new(big.Int).Mul(existing, delegatedSlash)
+				cut.Div(cut, preDelegated)
+				if cut.Cmp(remainingToSlash) > 0 {
+					cut.Set(remainingToSlash)
+				}
+			}
+			if cut.Cmp(existing) >= 0 {
+				remainingToSlash.Sub(remainingToSlash, existing)
+				k.DeleteDelegation(ctx, del.DelegatorAddress, validatorAddr)
+			} else if cut.Sign() > 0 {
+				remainingToSlash.Sub(remainingToSlash, cut)
+				del.Amount = new(big.Int).Sub(existing, cut).String()
+				k.SetDelegation(ctx, del)
+			}
+		}
+	}
+}
+
 // SlashValidator slashes a validator with progressive escalation.
 func (k Keeper) SlashValidator(ctx sdk.Context, validatorAddr string, amount *big.Int, reason string) {
 	val, found := k.GetValidator(ctx, validatorAddr)
@@ -524,22 +577,22 @@ func (k Keeper) SlashValidator(ctx sdk.Context, validatorAddr string, amount *bi
 	if selfStake == nil {
 		selfStake = new(big.Int)
 	}
-	slashInt := new(big.Int).Set(adjustedAmount)
-	if slashInt.Cmp(selfStake) > 0 {
-		slashInt.Set(selfStake)
-		// Overflow to delegated
-		overflow := new(big.Int).Sub(adjustedAmount, selfStake)
-		delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
-		if delegated == nil {
-			delegated = new(big.Int)
-		}
-		if overflow.Cmp(delegated) > 0 {
-			overflow.Set(delegated)
-		}
-		delegated.Sub(delegated, overflow)
-		val.DelegatedStake = delegated.String()
-		slashInt.Add(slashInt, overflow)
+	preDelegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
+	if preDelegated == nil {
+		preDelegated = new(big.Int)
 	}
+
+	selfSlash := new(big.Int).Set(adjustedAmount)
+	delegatedSlash := new(big.Int)
+	if selfSlash.Cmp(selfStake) > 0 {
+		selfSlash.Set(selfStake)
+		overflow := new(big.Int).Sub(adjustedAmount, selfStake)
+		if overflow.Cmp(preDelegated) > 0 {
+			overflow.Set(preDelegated)
+		}
+		delegatedSlash.Set(overflow)
+	}
+	slashInt := new(big.Int).Add(selfSlash, delegatedSlash)
 
 	// Route slashed tokens to development fund
 	if slashInt.Sign() > 0 {
@@ -547,11 +600,6 @@ func (k Keeper) SlashValidator(ctx sdk.Context, validatorAddr string, amount *bi
 		if err := k.bankKeeper.SendCoinsFromModuleToModule(ctx, types.ModuleName, "development_fund", slashCoins); err != nil {
 			// Abort slash on routing failure
 			return
-		}
-
-		selfStake.Sub(selfStake, new(big.Int).Sub(slashInt, new(big.Int)))
-		if selfStake.Sign() < 0 {
-			selfStake.SetInt64(0)
 		}
 	}
 
@@ -562,24 +610,19 @@ func (k Keeper) SlashValidator(ctx sdk.Context, validatorAddr string, amount *bi
 		val.LastSlashHeight = uint64(ctx.BlockHeight())
 	}
 
-	// Update stake values
-	selfStakeNew, _ := new(big.Int).SetString(val.SelfDelegation, 10)
-	if selfStakeNew == nil {
-		selfStakeNew = new(big.Int)
-	}
-	selfStakeNew.Sub(selfStakeNew, slashInt)
+	// Update validator stake fields and synchronized Delegation records
+	selfStakeNew := new(big.Int).Sub(selfStake, selfSlash)
 	if selfStakeNew.Sign() < 0 {
 		selfStakeNew.SetInt64(0)
 	}
-	val.SelfDelegation = selfStakeNew.String()
-
-	// Recalculate total
-	delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
-	if delegated == nil {
-		delegated = new(big.Int)
+	delegatedNew := new(big.Int).Sub(preDelegated, delegatedSlash)
+	if delegatedNew.Sign() < 0 {
+		delegatedNew.SetInt64(0)
 	}
-	total := new(big.Int).Add(selfStakeNew, delegated)
-	val.TotalStake = total.String()
+	val.SelfDelegation = selfStakeNew.String()
+	val.DelegatedStake = delegatedNew.String()
+	val.TotalStake = new(big.Int).Add(selfStakeNew, delegatedNew).String()
+	k.reduceDelegationsAfterSlash(ctx, validatorAddr, selfSlash, delegatedSlash, preDelegated)
 
 	// Reputation decrease
 	if val.ReputationScore >= params.ReputationSlashDelta {
@@ -644,22 +687,22 @@ func (k Keeper) SlashValidatorToModule(ctx sdk.Context, validatorAddr string, am
 	if selfStake == nil {
 		selfStake = new(big.Int)
 	}
-	slashInt := new(big.Int).Set(adjustedAmount)
-	if slashInt.Cmp(selfStake) > 0 {
-		slashInt.Set(selfStake)
-		// Overflow to delegated
-		overflow := new(big.Int).Sub(adjustedAmount, selfStake)
-		delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
-		if delegated == nil {
-			delegated = new(big.Int)
-		}
-		if overflow.Cmp(delegated) > 0 {
-			overflow.Set(delegated)
-		}
-		delegated.Sub(delegated, overflow)
-		val.DelegatedStake = delegated.String()
-		slashInt.Add(slashInt, overflow)
+	preDelegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
+	if preDelegated == nil {
+		preDelegated = new(big.Int)
 	}
+
+	selfSlash := new(big.Int).Set(adjustedAmount)
+	delegatedSlash := new(big.Int)
+	if selfSlash.Cmp(selfStake) > 0 {
+		selfSlash.Set(selfStake)
+		overflow := new(big.Int).Sub(adjustedAmount, selfStake)
+		if overflow.Cmp(preDelegated) > 0 {
+			overflow.Set(preDelegated)
+		}
+		delegatedSlash.Set(overflow)
+	}
+	slashInt := new(big.Int).Add(selfSlash, delegatedSlash)
 
 	// Route slashed tokens to the specified destination module
 	if slashInt.Sign() > 0 {
@@ -677,24 +720,19 @@ func (k Keeper) SlashValidatorToModule(ctx sdk.Context, validatorAddr string, am
 		val.LastSlashHeight = uint64(ctx.BlockHeight())
 	}
 
-	// Update stake values
-	selfStakeNew, _ := new(big.Int).SetString(val.SelfDelegation, 10)
-	if selfStakeNew == nil {
-		selfStakeNew = new(big.Int)
-	}
-	selfStakeNew.Sub(selfStakeNew, slashInt)
+	// Update validator stake fields and synchronized Delegation records
+	selfStakeNew := new(big.Int).Sub(selfStake, selfSlash)
 	if selfStakeNew.Sign() < 0 {
 		selfStakeNew.SetInt64(0)
 	}
-	val.SelfDelegation = selfStakeNew.String()
-
-	// Recalculate total
-	delegated, _ := new(big.Int).SetString(val.DelegatedStake, 10)
-	if delegated == nil {
-		delegated = new(big.Int)
+	delegatedNew := new(big.Int).Sub(preDelegated, delegatedSlash)
+	if delegatedNew.Sign() < 0 {
+		delegatedNew.SetInt64(0)
 	}
-	total := new(big.Int).Add(selfStakeNew, delegated)
-	val.TotalStake = total.String()
+	val.SelfDelegation = selfStakeNew.String()
+	val.DelegatedStake = delegatedNew.String()
+	val.TotalStake = new(big.Int).Add(selfStakeNew, delegatedNew).String()
+	k.reduceDelegationsAfterSlash(ctx, validatorAddr, selfSlash, delegatedSlash, preDelegated)
 
 	// Reputation decrease
 	if val.ReputationScore >= params.ReputationSlashDelta {

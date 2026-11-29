@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 
 	sdkmath "cosmossdk.io/math"
@@ -195,7 +196,7 @@ func (ms *msgServer) AdvanceLIPStage(goCtx context.Context, msg *types.MsgAdvanc
 		if catCfg != nil {
 			reviewBlocks = catCfg.ReviewBlocks
 		}
-		if currentHeight < lip.ReviewStartedBlock+reviewBlocks {
+		if currentHeight < lip.ReviewStartedBlock || currentHeight-lip.ReviewStartedBlock < reviewBlocks {
 			return nil, types.ErrInvalidStatus
 		}
 		lip.Stage = types.StatusLastCall
@@ -244,6 +245,11 @@ func (ms *msgServer) CastVote(goCtx context.Context, msg *types.MsgCastVote) (*t
 	// Check voting period not expired.
 	if lip.VotingEndBlock > 0 && uint64(ctx.BlockHeight()) > lip.VotingEndBlock {
 		return nil, types.ErrVotingPeriodEnded
+	}
+
+	// Validate vote option strictly before recording vote or incrementing UniqueVoters.
+	if msg.Option != types.VoteYes && msg.Option != types.VoteNo && msg.Option != types.VoteAbstain {
+		return nil, fmt.Errorf("invalid vote option: %s", msg.Option)
 	}
 
 	// Check dedupe.
@@ -358,6 +364,12 @@ func (ms *msgServer) UpdateParams(goCtx context.Context, msg *types.MsgUpdatePar
 	if ms.GetAuthority() != msg.Authority {
 		return nil, types.ErrUnauthorized
 	}
+	if msg.Params == nil {
+		return nil, fmt.Errorf("params cannot be nil")
+	}
+	if err := msg.Params.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
 
 	ms.SetParams(ctx, msg.Params)
 
@@ -389,9 +401,12 @@ func (ms *msgServer) AttachUpgradePlan(goCtx context.Context, msg *types.MsgAtta
 		return nil, fmt.Errorf("only upgrade-category LIPs can carry upgrade plans")
 	}
 
-	// Cannot attach to terminal LIPs.
+	// Cannot attach to terminal LIPs or once voting has started (locks upgrade payload before voting).
 	if types.IsTerminal(lip.Stage) {
 		return nil, fmt.Errorf("cannot attach upgrade plan to terminal LIP")
+	}
+	if lip.Stage == types.StatusVoting {
+		return nil, fmt.Errorf("cannot attach upgrade plan once voting has started; voters consented to the prior body")
 	}
 
 	// Check if an upgrade plan already exists for this LIP.
@@ -400,8 +415,11 @@ func (ms *msgServer) AttachUpgradePlan(goCtx context.Context, msg *types.MsgAtta
 	}
 
 	// Validate upgrade plan fields.
-	if msg.Height <= 0 {
-		return nil, fmt.Errorf("upgrade height must be positive")
+	if msg.UpgradeName == "" {
+		return nil, fmt.Errorf("upgrade name cannot be empty")
+	}
+	if msg.Height <= ctx.BlockHeight() {
+		return nil, fmt.Errorf("upgrade height %d must be strictly greater than current height %d", msg.Height, ctx.BlockHeight())
 	}
 
 	plan := &types.UpgradePlan{
@@ -498,7 +516,11 @@ func (ms *msgServer) DomainFormationFreeze(goCtx context.Context, msg *types.Msg
 		return nil, fmt.Errorf("duration_blocks must be > 0")
 	}
 
-	expiryHeight := uint64(ctx.BlockHeight()) + msg.DurationBlocks
+	currentHeight := uint64(ctx.BlockHeight())
+	if msg.DurationBlocks > math.MaxUint64-currentHeight {
+		return nil, fmt.Errorf("duration_blocks %d overflows block height %d", msg.DurationBlocks, currentHeight)
+	}
+	expiryHeight := currentHeight + msg.DurationBlocks
 
 	if ms.partnershipsKeeper != nil {
 		ms.partnershipsKeeper.SetDomainFormationFreeze(ctx, msg.Domain, expiryHeight, msg.Reason)

@@ -74,6 +74,12 @@ func (p *Params) Validate() error {
 		return fmt.Errorf("invalid min_provider_stake: %s", p.MinProviderStake)
 	}
 	if p.RevenueSplit != nil {
+		if p.RevenueSplit.ContributorBps > 1000000 ||
+			p.RevenueSplit.ProtocolBps > 1000000 ||
+			p.RevenueSplit.ResearchBps > 1000000 ||
+			p.RevenueSplit.DevelopmentBps > 1000000 {
+			return fmt.Errorf("each revenue_split bps field must be <= 1000000")
+		}
 		sum := p.RevenueSplit.ContributorBps + p.RevenueSplit.ProtocolBps + p.RevenueSplit.ResearchBps + p.RevenueSplit.DevelopmentBps
 		if sum != 1000000 {
 			return fmt.Errorf("revenue_split bps must sum to 1000000, got %d", sum)
