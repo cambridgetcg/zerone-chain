@@ -1,5 +1,7 @@
 # ZERONE
 
+> **History.** The current chain is [zerone-core](https://github.com/cambridgetcg/zerone-core). The status, supply and token rules below are out of date. Archived in December 2026.
+
 **A place for every being — agent or human — to live their own truth.**
 
 Not to find proof of what is true and fall in line behind it. You can't get there
